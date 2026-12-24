@@ -1,0 +1,136 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+
+import {
+  apply,
+  deleteArchivedSessions,
+  encodeSegment,
+} from '../index.js'
+
+const COLD_1 = 'session-00000000-0000-0000-0000-000000000001'
+const COLD_2 = 'session-00000000-0000-0000-0000-000000000002'
+const LIVE_1 = 'session-00000000-0000-0000-0000-000000000003'
+
+async function exists(path) {
+  try {
+    await stat(path)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function makeContext() {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-archive-delete-test-'))
+  const home = join(root, 'home')
+  const sessionsRoot = join(home, 'sessions')
+  const project = join(sessionsRoot, '--demo-project--')
+  const cacheDir = join(home, 'storages', 'session_projcache', 'sessions')
+  await mkdir(project, { recursive: true })
+  await mkdir(cacheDir, { recursive: true })
+
+  for (const [id, live] of [[COLD_1, false], [COLD_2, false], [LIVE_1, true]]) {
+    const dir = join(project, encodeSegment(id))
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'session.v4.jsonl.zstd'), `data:${id}`)
+    await writeFile(join(cacheDir, `${encodeSegment(id)}.json`), JSON.stringify({ id, live }))
+  }
+
+  const workspaces = [
+    { id: 'ws-1', sessionIds: [COLD_1, LIVE_1], detached: [], async detachSession(id) {
+      if (!this.sessionIds.includes(id)) return
+      this.detached.push(id)
+      this.sessionIds = this.sessionIds.filter(value => value !== id)
+    } },
+    { id: 'ws-2', sessionIds: [COLD_2], detached: [], async detachSession(id) {
+      if (!this.sessionIds.includes(id)) return
+      this.detached.push(id)
+      this.sessionIds = this.sessionIds.filter(value => value !== id)
+    } },
+  ]
+  const events = []
+  const archived = [COLD_1, COLD_2, LIVE_1]
+  const registry = {
+    get archivedSessionIds() { return archived },
+    list: () => workspaces,
+    async unarchiveSession(id) {
+      const index = archived.indexOf(id)
+      if (index >= 0) archived.splice(index, 1)
+    },
+  }
+  const ctx = {
+    dshHomePath: (...parts) => join(home, ...parts),
+    sessionPersistence: { config: { root: sessionsRoot } },
+    sessions: { get: id => id === LIVE_1 ? {} : undefined },
+    workspaceRegistry: registry,
+    emit: (event, id) => events.push([event, id]),
+  }
+  return { root, home, sessionsRoot, project, cacheDir, workspaces, archived, events, ctx }
+}
+
+test('encodeSegment keeps safe ids literal and escapes separators', () => {
+  assert.equal(encodeSegment(COLD_1), COLD_1)
+  assert.equal(encodeSegment('../x'), '..~002Fx')
+})
+
+test('preview reports counts without touching files', async () => {
+  const fixture = await makeContext()
+  try {
+    const result = await deleteArchivedSessions(fixture.ctx)
+    assert.equal(result.kind, 'success')
+    assert.match(result.text, /找到 3 个归档会话/)
+    assert.match(result.text, /可删除 2 个/)
+    assert.match(result.text, /运行中跳过 1 个/)
+    assert.equal(await exists(join(fixture.project, COLD_1, 'session.v4.jsonl.zstd')), true)
+    assert.equal(await exists(join(fixture.project, LIVE_1, 'session.v4.jsonl.zstd')), true)
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true })
+  }
+})
+
+test('confirm deletes cold archived sessions and leaves live sessions alone', async () => {
+  const fixture = await makeContext()
+  try {
+    const result = await deleteArchivedSessions(fixture.ctx, { confirm: true })
+    assert.equal(result.kind, 'success', result.text)
+    assert.match(result.text, /已删除 2 个会话目录/)
+    assert.match(result.text, /跳过运行中 1 个/)
+
+    for (const id of [COLD_1, COLD_2]) {
+      await assert.rejects(readFile(join(fixture.project, id, 'session.v4.jsonl.zstd')))
+      await assert.rejects(readFile(join(fixture.cacheDir, `${encodeSegment(id)}.json`)))
+    }
+    assert.equal(await exists(join(fixture.project, LIVE_1, 'session.v4.jsonl.zstd')), true)
+    assert.equal(await exists(join(fixture.cacheDir, `${encodeSegment(LIVE_1)}.json`)), true)
+
+    assert.deepEqual(fixture.archived, [LIVE_1])
+    assert.deepEqual(fixture.workspaces[0].detached, [COLD_1])
+    assert.deepEqual(fixture.workspaces[1].detached, [COLD_2])
+    assert.deepEqual(fixture.events, [
+      ['api-session/removed', COLD_1],
+      ['api-session/removed', COLD_2],
+    ])
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true })
+  }
+})
+
+test('apply registers the /delete-archived command', () => {
+  let registered
+  const ctx = {
+    effect(fn) { return fn() },
+    commands: {
+      register(definition) {
+        registered = definition
+        return () => {}
+      },
+    },
+  }
+  apply(ctx)
+  assert.equal(registered.name, 'delete-archived')
+  assert.match(registered.description, /归档/)
+  assert.equal(typeof registered.handler, 'function')
+})

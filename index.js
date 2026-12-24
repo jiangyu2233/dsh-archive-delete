@@ -1,0 +1,334 @@
+/**
+ * dsh-archive-delete
+ *
+ * Adds a human-facing /delete-archived command that permanently removes every
+ * archived session from the workspace registry, the session-log store, and the
+ * session projection cache. `/delete-archived` previews; only
+ * `/delete-archived confirm` mutates anything.
+ *
+ * Live sessions are skipped: deleting an open log while its owner holds write
+ * ownership is not safe. Restart DSH to make those sessions cold, then retry.
+ */
+import { readdir, rm, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { isAbsolute, join, relative, resolve } from 'node:path'
+
+export const name = 'archive-delete'
+export const inject = ['commands', 'workspaceRegistry', 'sessionPersistence', 'sessions']
+
+const COMMAND = 'delete-archived'
+const CONFIRM = 'confirm'
+const USAGE = 'Usage: /delete-archived (preview) or /delete-archived confirm (delete)'
+
+let cleaning = false
+
+/**
+ * Encode an arbitrary session id as one safe path segment. This mirrors the
+ * encoding used by the JSONL session-persistence backend so a plugin can find
+ * a session's directory without importing that backend's private module.
+ * @param {string} raw
+ * @returns {string}
+ */
+export function encodeSegment(raw) {
+  if (typeof raw !== 'string' || raw.length === 0) {
+    throw new TypeError('cannot encode an empty path segment')
+  }
+  if (raw === '.') return '~002E'
+  if (raw === '..') return '~002E~002E'
+  let out = ''
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i)
+    const ch = String.fromCharCode(code)
+    if (ch !== '~' && /^[A-Za-z0-9._-]$/.test(ch)) {
+      out += ch
+    } else {
+      out += `~${code.toString(16).toUpperCase().padStart(4, '0')}`
+    }
+  }
+  return out
+}
+
+/**
+ * @param {unknown} error
+ * @returns {string}
+ */
+function messageOf(error) {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * @param {string} path
+ * @returns {Promise<boolean>}
+ */
+async function pathExists(path) {
+  try {
+    await stat(path)
+    return true
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+      return false
+    }
+    throw error
+  }
+}
+
+/**
+ * @param {string} root
+ * @param {string} target
+ * @returns {boolean}
+ */
+function isWithin(root, target) {
+  const rel = relative(resolve(root), resolve(target))
+  return rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel)
+}
+
+/**
+ * @param {any} ctx
+ * @returns {string}
+ */
+function dshHomeOf(ctx) {
+  if (typeof ctx.dshHomePath === 'function') {
+    try {
+      const home = ctx.dshHomePath()
+      if (typeof home === 'string' && home.length > 0) return resolve(home)
+    } catch {
+      // Fall through to the environment/default below.
+    }
+  }
+  const configured = process.env.DSH_HOME
+  if (typeof configured === 'string' && configured.trim().length > 0) {
+    return resolve(configured)
+  }
+  return resolve(join(homedir(), '.dsh'))
+}
+
+/**
+ * @param {any} ctx
+ * @returns {string}
+ */
+function sessionRootOf(ctx) {
+  const configured = ctx.sessionPersistence?.config?.root
+  if (typeof configured === 'string' && configured.trim().length > 0) {
+    return resolve(configured)
+  }
+  return join(dshHomeOf(ctx), 'sessions')
+}
+
+/**
+ * @param {any} ctx
+ * @returns {string}
+ */
+function projectionCacheDirOf(ctx) {
+  return join(dshHomeOf(ctx), 'storages', 'session_projcache', 'sessions')
+}
+
+/**
+ * @param {any} ctx
+ * @returns {string[]}
+ */
+function archivedIdsOf(ctx) {
+  const raw = ctx.workspaceRegistry.archivedSessionIds
+  return Array.isArray(raw) ? [...new Set(raw)] : []
+}
+
+/**
+ * Locate every on-disk session directory whose leaf name encodes one of the
+ * requested ids. The JSONL backend stores `<root>/<project-key>/<encoded-id>/`.
+ * Scanning the project directories avoids depending on the backend's private
+ * path helpers and also finds unlisted stray directories.
+ * @param {string} root
+ * @param {readonly string[]} ids
+ * @returns {Promise<Map<string, string[]>>}
+ */
+async function findSessionDirs(root, ids) {
+  const wanted = new Map(ids.map(id => [encodeSegment(id), id]))
+  /** @type {Map<string, string[]>} */
+  const found = new Map(ids.map(id => [id, []]))
+  let projects
+  try {
+    projects = await readdir(root, { withFileTypes: true })
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+      return found
+    }
+    throw error
+  }
+  for (const project of projects) {
+    if (!project.isDirectory()) continue
+    const projectPath = join(root, project.name)
+    let entries
+    try {
+      entries = await readdir(projectPath, { withFileTypes: true })
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error
+        && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) continue
+      throw error
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue
+      const id = wanted.get(entry.name)
+      if (id !== undefined) found.get(id).push(join(projectPath, entry.name))
+    }
+  }
+  return found
+}
+
+/**
+ * @param {any} ctx
+ * @returns {{ archived: string[], live: string[], cold: string[] }}
+ */
+function classify(ctx) {
+  const archived = archivedIdsOf(ctx)
+  /** @type {string[]} */
+  const live = []
+  /** @type {string[]} */
+  const cold = []
+  for (const id of archived) {
+    if (ctx.sessions.get(id) !== undefined) live.push(id)
+    else cold.push(id)
+  }
+  return { archived, live, cold }
+}
+
+/**
+ * @param {any} ctx
+ * @returns {Promise<{ kind: 'success' | 'error', text: string }>}
+ */
+async function preview(ctx) {
+  const { archived, live, cold } = classify(ctx)
+  if (archived.length === 0) {
+    return { kind: 'success', text: '没有归档会话。' }
+  }
+  let dirCount = 0
+  try {
+    const dirs = await findSessionDirs(sessionRootOf(ctx), cold)
+    for (const list of dirs.values()) dirCount += list.length
+  } catch {
+    // The preview must still be usable when the session root cannot be read;
+    // the confirm path will report the concrete filesystem error.
+  }
+  const lines = [
+    `找到 ${archived.length} 个归档会话：可删除 ${cold.length} 个${live.length > 0 ? `，运行中跳过 ${live.length} 个` : ''}；磁盘会话目录 ${dirCount} 个。`,
+    '运行 /delete-archived confirm 永久删除（不可恢复）。',
+  ]
+  return { kind: 'success', text: lines.join('\n') }
+}
+
+/**
+ * Permanently delete every cold archived session. Without `confirm: true`
+ * this is a read-only preview.
+ * @param {any} ctx
+ * @param {{ confirm?: boolean, signal?: AbortSignal }} [options]
+ * @returns {Promise<{ kind: 'success' | 'error', text: string }>}
+ */
+export async function deleteArchivedSessions(ctx, options = {}) {
+  if (options.confirm !== true) return preview(ctx)
+  if (cleaning) {
+    return { kind: 'error', text: '已有一个归档清理正在运行。' }
+  }
+  cleaning = true
+  try {
+    const { archived, live, cold } = classify(ctx)
+    if (archived.length === 0) {
+      return { kind: 'success', text: '没有归档会话。' }
+    }
+    if (cold.length === 0) {
+      return { kind: 'success', text: `归档会话均在运行中，已跳过 ${live.length} 个。` }
+    }
+
+    const root = sessionRootOf(ctx)
+    const cacheDir = projectionCacheDirOf(ctx)
+    const dirsById = await findSessionDirs(root, cold)
+    const warnings = []
+    const failures = []
+    let deleted = 0
+    let missing = 0
+    let detached = 0
+    let unarchived = 0
+
+    for (const id of cold) {
+      options.signal?.throwIfAborted?.()
+      const sessionDirs = dirsById.get(id) ?? []
+      let fileFailure = false
+
+      for (const dir of sessionDirs) {
+        if (!isWithin(root, dir)) {
+          failures.push(`${id}: 会话目录不在 sessions 根目录内`)
+          fileFailure = true
+          continue
+        }
+        try {
+          await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 150 })
+          deleted += 1
+        } catch (error) {
+          failures.push(`${id}: 删除会话目录失败：${messageOf(error)}`)
+          fileFailure = true
+        }
+      }
+      if (sessionDirs.length === 0) missing += 1
+      if (fileFailure) continue
+
+      // The projection cache is derived data. Its loss is reported, but the
+      // authoritative session log has already been removed, so the workspace
+      // references are still cleaned instead of leaving a visible ghost.
+      try {
+        const cacheFile = join(cacheDir, `${encodeSegment(id)}.json`)
+        if (await pathExists(cacheFile)) await rm(cacheFile, { force: true })
+      } catch (error) {
+        warnings.push(`${id}: 删除投影缓存失败：${messageOf(error)}`)
+      }
+
+      try {
+        for (const workspace of ctx.workspaceRegistry.list()) {
+          const had = workspace.sessionIds.includes(id)
+          await workspace.detachSession(id)
+          if (had) detached += 1
+        }
+      } catch (error) {
+        failures.push(`${id}: 解除工作区关联失败：${messageOf(error)}`)
+      }
+
+      try {
+        await ctx.workspaceRegistry.unarchiveSession(id)
+        unarchived += 1
+      } catch (error) {
+        failures.push(`${id}: 取消归档失败：${messageOf(error)}`)
+      }
+
+      try {
+        ctx.emit?.('api-session/removed', id)
+      } catch {
+        // Notification is best-effort; the durable state is already updated.
+      }
+    }
+
+    const lines = [
+      `已删除 ${deleted} 个会话目录；跳过运行中 ${live.length} 个；未找到目录 ${missing} 个；解除工作区关联 ${detached} 个；取消归档 ${unarchived} 个。`,
+    ]
+    if (warnings.length > 0) lines.push(`警告：\n${warnings.join('\n')}`)
+    if (failures.length > 0) lines.push(`失败：\n${failures.join('\n')}`)
+    return { kind: failures.length > 0 ? 'error' : 'success', text: lines.join('\n') }
+  } finally {
+    cleaning = false
+  }
+}
+
+/**
+ * Register the human-facing command for every composed command adapter.
+ * @param {any} ctx
+ */
+export function apply(ctx) {
+  ctx.effect(() => ctx.commands.register({
+    definitionId: 'dsh-archive-delete',
+    name: COMMAND,
+    description: '永久删除所有已归档会话（默认预览，confirm 后执行）',
+    handler: async (invocation) => {
+      const input = invocation.rawInput.trim()
+      if (input === '') return preview(ctx)
+      if (input === CONFIRM) {
+        return deleteArchivedSessions(ctx, { confirm: true, signal: invocation.signal })
+      }
+      return { kind: 'error', text: USAGE }
+    },
+  }), 'dsh-archive-delete: command')
+}
