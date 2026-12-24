@@ -19,12 +19,12 @@ window.__ModuleLoader__.load({
       'menu.delete': '删除会话',
       'actions.delete': '删除会话',
       'dialog.title': '永久删除这个对话？',
-      'dialog.description': '“{title}”的会话日志和工作区引用都会被永久删除，此操作不可恢复。',
+      'dialog.description': '“{title}”的会话日志和工作区引用都会被永久删除，正在运行的会话会先停止。此操作不可恢复。',
       'dialog.cancel': '取消',
       'dialog.delete': '删除',
       'dialog.deleting': '正在删除…',
       'dialog.failed': '删除失败，请稍后重试。',
-      'dialog.running': '该会话正在运行，停止它之后才能删除。',
+      'dialog.running': '该会话正在运行。',
       'dialog.untitled': '未命名会话',
     }
 
@@ -32,12 +32,12 @@ window.__ModuleLoader__.load({
       'menu.delete': 'Delete session',
       'actions.delete': 'Delete session',
       'dialog.title': 'Permanently delete this conversation?',
-      'dialog.description': 'The session log and workspace references for “{title}” will be permanently removed. This cannot be undone.',
+      'dialog.description': 'The session log and workspace references for “{title}” will be permanently removed, stopping the session first if it is still running. This cannot be undone.',
       'dialog.cancel': 'Cancel',
       'dialog.delete': 'Delete',
       'dialog.deleting': 'Deleting…',
       'dialog.failed': 'Delete failed. Try again later.',
-      'dialog.running': 'This session is still running. Stop it before deleting.',
+      'dialog.running': 'This session is still running.',
       'dialog.untitled': 'Untitled session',
     }
 

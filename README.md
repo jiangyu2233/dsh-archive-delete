@@ -17,7 +17,7 @@
   - 若该会话已归档，还会从 `archivedSessionIds` 移除
   - `storages/session_projcache/sessions/<session-id>.json` 投影缓存
   - 向 Web 客户端发送 `api-session/removed` 通知
-- 正在运行的会话会被跳过或拒绝删除。重启/停止会话后再删除即可。
+- 正在运行的会话会先停止，并从运行时移除，然后删除；不再显示“对话正在运行”而拒绝删除。
 - 不删除附件对象（附件按内容寻址，可能被其他会话共享），也不处理第三方插件自己的数据。
 
 ## 安装
@@ -33,7 +33,7 @@ pnpm dsh plugin --profile web add ./path/to/dsh-archive-delete
 或者使用打包好的 tarball：
 
 ```sh
-pnpm dsh plugin --profile web add ./dsh-archive-delete-0.2.0.tgz
+pnpm dsh plugin --profile web add ./dsh-archive-delete-0.2.1.tgz
 ```
 
 安装后重启 DSH（或等待 profile 热更新），刷新页面即可看到侧边栏删除键和 `/delete-archived` 命令。
@@ -78,7 +78,7 @@ dsh plugin --profile web add github:jiangyu2233/dsh-archive-delete
 - 依赖内置 JSONL session persistence 的目录布局（`sessions/<project-key>/<session-id>/`）。如果部署使用了其他持久化后端，插件仍会清理 workspace/归档引用，但不一定能找到并删除日志文件。
 - 侧边栏删除键可删除任意冷会话（已归档或未归档）；批量命令只处理 `archivedSessionIds`。
 - 不会自动删除其 fork 子会话或子代理会话。
-- 如果会话仍处于 live 状态，删除会被拒绝，不会强行销毁运行中的 Agent/Session。
+- 删除 live 会话时会取消当前回合并移出运行时；这一步使用当前 DSH 版本的运行时结构，若结构不匹配会返回错误，避免只删除一半。
 
 ## 开发
 

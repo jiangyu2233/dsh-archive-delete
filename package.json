@@ -1,6 +1,6 @@
 {
   "name": "dsh-archive-delete",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "A DeepSeek Harness plugin that adds a sidebar delete action and /delete-archived command for permanently deleting sessions.",
   "type": "module",
   "main": "index.js",

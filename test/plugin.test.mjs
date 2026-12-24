@@ -56,6 +56,35 @@ async function makeContext() {
   ]
   const events = []
   const archived = [COLD_1, COLD_2, LIVE_1]
+  const liveSession = { id: LIVE_1, header: { id: LIVE_1 } }
+  const sessionEntries = new Map([[LIVE_1, {
+    id: LIVE_1,
+    session: liveSession,
+    detach() { sessionEntries.delete(LIVE_1) },
+  }]])
+  const liveAgent = {
+    id: LIVE_1,
+    status: 'running',
+    canceled: 0,
+    cancel() {
+      this.canceled += 1
+      this.status = 'idle'
+    },
+    async whenIdle() {},
+  }
+  const agentEntries = new Map([[LIVE_1, { id: LIVE_1, agent: liveAgent }]])
+  let writerClosed = 0
+  const writer = { id: LIVE_1, async close() { writerClosed += 1 } }
+  const tracker = { writers: new Map([[LIVE_1, writer]]) }
+  const agents = {
+    get: id => agentEntries.get(id)?.agent,
+    store: agentEntries,
+    detachEntered(entry) { agentEntries.delete(entry.id) },
+  }
+  const sessions = {
+    get: id => sessionEntries.get(id)?.session,
+    store: sessionEntries,
+  }
   const registry = {
     get archivedSessionIds() { return archived },
     list: () => workspaces,
@@ -66,12 +95,16 @@ async function makeContext() {
   }
   const ctx = {
     dshHomePath: (...parts) => join(home, ...parts),
-    sessionPersistence: { config: { root: sessionsRoot } },
-    sessions: { get: id => id === LIVE_1 ? {} : undefined },
+    sessionPersistence: { config: { root: sessionsRoot }, tracker },
+    sessions,
+    agents,
     workspaceRegistry: registry,
     emit: (event, id) => events.push([event, id]),
   }
-  return { root, home, sessionsRoot, project, cacheDir, workspaces, archived, events, ctx }
+  return {
+    root, home, sessionsRoot, project, cacheDir, workspaces, archived, events, ctx,
+    sessionEntries, agentEntries, liveAgent, getWriterClosed: () => writerClosed,
+  }
 }
 
 test('encodeSegment keeps safe ids literal and escapes separators', () => {
@@ -85,8 +118,8 @@ test('preview reports counts without touching files', async () => {
     const result = await deleteArchivedSessions(fixture.ctx)
     assert.equal(result.kind, 'success')
     assert.match(result.text, /找到 3 个归档会话/)
-    assert.match(result.text, /可删除 2 个/)
-    assert.match(result.text, /运行中跳过 1 个/)
+    assert.match(result.text, /其中 1 个正在运行/)
+    assert.match(result.text, /确认时会先停止/)
     assert.equal(await exists(join(fixture.project, COLD_1, 'session.v4.jsonl.zstd')), true)
     assert.equal(await exists(join(fixture.project, LIVE_1, 'session.v4.jsonl.zstd')), true)
   } finally {
@@ -94,28 +127,30 @@ test('preview reports counts without touching files', async () => {
   }
 })
 
-test('confirm deletes cold archived sessions and leaves live sessions alone', async () => {
+test('confirm stops live archived sessions and deletes every archived session', async () => {
   const fixture = await makeContext()
   try {
     const result = await deleteArchivedSessions(fixture.ctx, { confirm: true })
     assert.equal(result.kind, 'success', result.text)
-    assert.match(result.text, /已删除 2 个会话目录/)
-    assert.match(result.text, /跳过运行中 1 个/)
+    assert.match(result.text, /已删除 3 个会话目录/)
+    assert.match(result.text, /停止运行中会话 1 个/)
 
-    for (const id of [COLD_1, COLD_2]) {
+    for (const id of [COLD_1, COLD_2, LIVE_1]) {
       await assert.rejects(readFile(join(fixture.project, id, 'session.v4.jsonl.zstd')))
       await assert.rejects(readFile(join(fixture.cacheDir, `${encodeSegment(id)}.json`)))
     }
-    assert.equal(await exists(join(fixture.project, LIVE_1, 'session.v4.jsonl.zstd')), true)
-    assert.equal(await exists(join(fixture.cacheDir, `${encodeSegment(LIVE_1)}.json`)), true)
-
-    assert.deepEqual(fixture.archived, [LIVE_1])
-    assert.deepEqual(fixture.workspaces[0].detached, [COLD_1])
+    assert.deepEqual(fixture.archived, [])
+    assert.deepEqual(fixture.workspaces[0].detached, [COLD_1, LIVE_1])
     assert.deepEqual(fixture.workspaces[1].detached, [COLD_2])
     assert.deepEqual(fixture.events, [
       ['api-session/removed', COLD_1],
       ['api-session/removed', COLD_2],
+      ['api-session/removed', LIVE_1],
     ])
+    assert.equal(fixture.liveAgent.canceled, 1)
+    assert.equal(fixture.sessionEntries.has(LIVE_1), false)
+    assert.equal(fixture.agentEntries.has(LIVE_1), false)
+    assert.ok(fixture.getWriterClosed() >= 1)
   } finally {
     await rm(fixture.root, { recursive: true, force: true })
   }
@@ -138,15 +173,22 @@ test('deleteSessionById deletes a non-archived cold session', async () => {
   }
 })
 
-test('deleteSessionById refuses a live session without touching its files', async () => {
+test('deleteSessionById stops and deletes a live session', async () => {
   const fixture = await makeContext()
   try {
     const result = await deleteSessionById(fixture.ctx, LIVE_1)
-    assert.equal(result.ok, false)
-    assert.equal(result.code, 'session-live')
-    assert.equal(await exists(join(fixture.project, LIVE_1, 'session.v4.jsonl.zstd')), true)
-    assert.equal(await exists(join(fixture.cacheDir, `${encodeSegment(LIVE_1)}.json`)), true)
-    assert.deepEqual(fixture.events, [])
+    assert.equal(result.ok, true, result.message)
+    assert.equal(result.stopped, true)
+    assert.equal(result.archived, true)
+    await assert.rejects(readFile(join(fixture.project, LIVE_1, 'session.v4.jsonl.zstd')))
+    await assert.rejects(readFile(join(fixture.cacheDir, `${encodeSegment(LIVE_1)}.json`)))
+    assert.deepEqual(fixture.archived, [COLD_1, COLD_2])
+    assert.deepEqual(fixture.workspaces[0].detached, [LIVE_1])
+    assert.deepEqual(fixture.events, [['api-session/removed', LIVE_1]])
+    assert.equal(fixture.liveAgent.canceled, 1)
+    assert.equal(fixture.sessionEntries.has(LIVE_1), false)
+    assert.equal(fixture.agentEntries.has(LIVE_1), false)
+    assert.ok(fixture.getWriterClosed() >= 1)
   } finally {
     await rm(fixture.root, { recursive: true, force: true })
   }

@@ -14,7 +14,7 @@ import { homedir } from 'node:os'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 
 export const name = 'archive-delete'
-export const inject = ['commands', 'workspaceRegistry', 'sessionPersistence', 'sessions']
+export const inject = ['commands', 'workspaceRegistry', 'sessionPersistence', 'sessions', 'agents']
 
 const COMMAND = 'delete-archived'
 const CONFIRM = 'confirm'
@@ -192,6 +192,76 @@ function classify(ctx) {
 }
 
 /**
+ * Stop and evict one live session so its writer and in-memory registry entries
+ * can be removed before the log directory is deleted.
+ *
+ * The public Agent/Session APIs do not expose an individual AgentHandle
+ * disposer. The current runtime keeps both live maps on the services and the
+ * JSONL persistence writer on its backend tracker, so eviction releases the
+ * same resources the normal teardown would: cancel/wait for the loop, close
+ * the write handle, detach the Session entry, and remove the Agent entry.
+ * Every step is feature-detected; a missing internal simply becomes a reported
+ * failure rather than a silent half-delete.
+ * @param {any} ctx
+ * @param {string} sessionId
+ * @returns {Promise<string[]>}
+ */
+async function evictLiveSession(ctx, sessionId) {
+  const failures = []
+  const agent = ctx.agents?.get?.(sessionId)
+  if (agent !== undefined) {
+    try {
+      if (agent.status === 'running' && typeof agent.cancel === 'function') {
+        agent.cancel({ kind: 'user' })
+      }
+      if (typeof agent.whenIdle === 'function') await agent.whenIdle()
+    } catch (error) {
+      failures.push(`停止运行中的 Agent 失败：${messageOf(error)}`)
+    }
+  }
+
+  const tracker = ctx.sessionPersistence?.tracker
+  let writer
+  if (tracker?.writers instanceof Map) writer = tracker.writers.get(sessionId)
+  if (writer === undefined && tracker?.openHandles instanceof Set) {
+    writer = [...tracker.openHandles].find(handle => handle?.id === sessionId)
+  }
+  if (writer !== undefined && writer !== null && typeof writer.close === 'function') {
+    try {
+      await writer.close()
+    } catch (error) {
+      failures.push(`关闭会话写入句柄失败：${messageOf(error)}`)
+    }
+  }
+
+  const sessionStore = ctx.sessions?.store
+  if (sessionStore instanceof Map) {
+    const entry = sessionStore.get(sessionId)
+    if (entry !== undefined && typeof entry.detach === 'function') {
+      try {
+        entry.detach()
+      } catch (error) {
+        failures.push(`移除 live Session 失败：${messageOf(error)}`)
+      }
+    }
+  }
+
+  const agentStore = ctx.agents?.store
+  if (agentStore instanceof Map) {
+    const entry = agentStore.get(sessionId)
+    if (entry !== undefined) {
+      try {
+        if (typeof ctx.agents.detachEntered === 'function') ctx.agents.detachEntered(entry)
+        else agentStore.delete(sessionId)
+      } catch (error) {
+        failures.push(`移除 live Agent 失败：${messageOf(error)}`)
+      }
+    }
+  }
+  return failures
+}
+
+/**
  * @param {any} ctx
  * @returns {Promise<{ kind: 'success' | 'error', text: string }>}
  */
@@ -202,14 +272,14 @@ async function preview(ctx) {
   }
   let dirCount = 0
   try {
-    const dirs = await findSessionDirs(sessionRootOf(ctx), cold)
+    const dirs = await findSessionDirs(sessionRootOf(ctx), archived)
     for (const list of dirs.values()) dirCount += list.length
   } catch {
     // The preview must still be usable when the session root cannot be read;
     // the confirm path will report the concrete filesystem error.
   }
   const lines = [
-    `找到 ${archived.length} 个归档会话：可删除 ${cold.length} 个${live.length > 0 ? `，运行中跳过 ${live.length} 个` : ''}；磁盘会话目录 ${dirCount} 个。`,
+    `找到 ${archived.length} 个归档会话${live.length > 0 ? `（其中 ${live.length} 个正在运行，确认时会先停止）` : ''}；磁盘会话目录 ${dirCount} 个。`,
     '运行 /delete-archived confirm 永久删除（不可恢复）。',
   ]
   return { kind: 'success', text: lines.join('\n') }
@@ -229,26 +299,32 @@ export async function deleteArchivedSessions(ctx, options = {}) {
   }
   cleaning = true
   try {
-    const { archived, live, cold } = classify(ctx)
+    const { archived, live } = classify(ctx)
     if (archived.length === 0) {
       return { kind: 'success', text: '没有归档会话。' }
     }
-    if (cold.length === 0) {
-      return { kind: 'success', text: `归档会话均在运行中，已跳过 ${live.length} 个。` }
-    }
-
+    const liveSet = new Set(live)
     const root = sessionRootOf(ctx)
     const cacheDir = projectionCacheDirOf(ctx)
-    const dirsById = await findSessionDirs(root, cold)
+    const dirsById = await findSessionDirs(root, archived)
     const warnings = []
     const failures = []
     let deleted = 0
+    let stopped = 0
     let missing = 0
     let detached = 0
     let unarchived = 0
 
-    for (const id of cold) {
+    for (const id of archived) {
       options.signal?.throwIfAborted?.()
+      if (liveSet.has(id)) {
+        const evictionFailures = await evictLiveSession(ctx, id)
+        if (evictionFailures.length > 0) {
+          failures.push(`${id}: 停止运行中会话失败：${evictionFailures.join('；')}`)
+          continue
+        }
+        stopped += 1
+      }
       const sessionDirs = dirsById.get(id) ?? []
       let fileFailure = false
 
@@ -304,7 +380,7 @@ export async function deleteArchivedSessions(ctx, options = {}) {
     }
 
     const lines = [
-      `已删除 ${deleted} 个会话目录；跳过运行中 ${live.length} 个；未找到目录 ${missing} 个；解除工作区关联 ${detached} 个；取消归档 ${unarchived} 个。`,
+      `已删除 ${deleted} 个会话目录；停止运行中会话 ${stopped} 个；未找到目录 ${missing} 个；解除工作区关联 ${detached} 个；取消归档 ${unarchived} 个。`,
     ]
     if (warnings.length > 0) lines.push(`警告：\n${warnings.join('\n')}`)
     if (failures.length > 0) lines.push(`失败：\n${failures.join('\n')}`)
@@ -330,19 +406,16 @@ function jsonResponse(status, body) {
 }
 
 /**
- * Delete one cold session addressed from the sidebar UI. Unlike the bulk
- * command this also accepts an ordinary, non-archived cold session.
+ * Delete one session addressed from the sidebar UI, including a live one: a
+ * live Agent is cancelled and evicted before its log directory is removed.
  * @param {any} ctx
  * @param {string} sessionId
  * @param {{ signal?: AbortSignal }} [options]
- * @returns {Promise<{ ok: boolean, code?: string, message?: string, deletedDirs?: number, archived?: boolean, warnings?: string[] }>}
+ * @returns {Promise<{ ok: boolean, code?: string, message?: string, deletedDirs?: number, archived?: boolean, stopped?: boolean, warnings?: string[] }>}
  */
 export async function deleteSessionById(ctx, sessionId, options = {}) {
   if (typeof sessionId !== 'string' || sessionId.length === 0) {
     return { ok: false, code: 'invalid-session', message: '会话 ID 无效。' }
-  }
-  if (ctx.sessions.get(sessionId) !== undefined) {
-    return { ok: false, code: 'session-live', message: '该会话正在运行，不能删除。' }
   }
 
   const archived = archivedIdsOf(ctx).includes(sessionId)
@@ -359,6 +432,15 @@ export async function deleteSessionById(ctx, sessionId, options = {}) {
   }
   if (!known) {
     return { ok: false, code: 'session-not-found', message: '会话不存在。' }
+  }
+
+  let stopped = false
+  if (ctx.sessions.get(sessionId) !== undefined) {
+    const evictionFailures = await evictLiveSession(ctx, sessionId)
+    if (evictionFailures.length > 0) {
+      return { ok: false, code: 'evict-failed', message: `停止会话失败：${evictionFailures.join('；')}` }
+    }
+    stopped = true
   }
 
   options.signal?.throwIfAborted?.()
@@ -418,7 +500,7 @@ export async function deleteSessionById(ctx, sessionId, options = {}) {
   if (failures.length > 0) {
     return { ok: false, code: 'partial-failure', message: failures.join('；'), warnings }
   }
-  return { ok: true, deletedDirs, archived, warnings }
+  return { ok: true, deletedDirs, archived, stopped, warnings }
 }
 
 /**
