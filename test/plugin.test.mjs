@@ -6,13 +6,16 @@ import test from 'node:test'
 
 import {
   apply,
+  DELETE_ROUTE,
   deleteArchivedSessions,
+  deleteSessionById,
   encodeSegment,
 } from '../index.js'
 
 const COLD_1 = 'session-00000000-0000-0000-0000-000000000001'
 const COLD_2 = 'session-00000000-0000-0000-0000-000000000002'
 const LIVE_1 = 'session-00000000-0000-0000-0000-000000000003'
+const COLD_3 = 'session-00000000-0000-0000-0000-000000000004'
 
 async function exists(path) {
   try {
@@ -32,7 +35,7 @@ async function makeContext() {
   await mkdir(project, { recursive: true })
   await mkdir(cacheDir, { recursive: true })
 
-  for (const [id, live] of [[COLD_1, false], [COLD_2, false], [LIVE_1, true]]) {
+  for (const [id, live] of [[COLD_1, false], [COLD_2, false], [LIVE_1, true], [COLD_3, false]]) {
     const dir = join(project, encodeSegment(id))
     await mkdir(dir, { recursive: true })
     await writeFile(join(dir, 'session.v4.jsonl.zstd'), `data:${id}`)
@@ -45,7 +48,7 @@ async function makeContext() {
       this.detached.push(id)
       this.sessionIds = this.sessionIds.filter(value => value !== id)
     } },
-    { id: 'ws-2', sessionIds: [COLD_2], detached: [], async detachSession(id) {
+    { id: 'ws-2', sessionIds: [COLD_2, COLD_3], detached: [], async detachSession(id) {
       if (!this.sessionIds.includes(id)) return
       this.detached.push(id)
       this.sessionIds = this.sessionIds.filter(value => value !== id)
@@ -113,6 +116,85 @@ test('confirm deletes cold archived sessions and leaves live sessions alone', as
       ['api-session/removed', COLD_1],
       ['api-session/removed', COLD_2],
     ])
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true })
+  }
+})
+
+test('deleteSessionById deletes a non-archived cold session', async () => {
+  const fixture = await makeContext()
+  try {
+    const result = await deleteSessionById(fixture.ctx, COLD_3)
+    assert.equal(result.ok, true)
+    assert.equal(result.deletedDirs, 1)
+    assert.equal(result.archived, false)
+    await assert.rejects(readFile(join(fixture.project, COLD_3, 'session.v4.jsonl.zstd')))
+    await assert.rejects(readFile(join(fixture.cacheDir, `${encodeSegment(COLD_3)}.json`)))
+    assert.deepEqual(fixture.workspaces[1].detached, [COLD_3])
+    assert.deepEqual(fixture.archived, [COLD_1, COLD_2, LIVE_1])
+    assert.deepEqual(fixture.events, [['api-session/removed', COLD_3]])
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true })
+  }
+})
+
+test('deleteSessionById refuses a live session without touching its files', async () => {
+  const fixture = await makeContext()
+  try {
+    const result = await deleteSessionById(fixture.ctx, LIVE_1)
+    assert.equal(result.ok, false)
+    assert.equal(result.code, 'session-live')
+    assert.equal(await exists(join(fixture.project, LIVE_1, 'session.v4.jsonl.zstd')), true)
+    assert.equal(await exists(join(fixture.cacheDir, `${encodeSegment(LIVE_1)}.json`)), true)
+    assert.deepEqual(fixture.events, [])
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true })
+  }
+})
+
+test('apply registers the web single-session delete route', async () => {
+  const fixture = await makeContext()
+  try {
+    let route
+    let command
+    fixture.ctx.effect = fn => fn()
+    fixture.ctx.commands = {
+      register(definition) {
+        command = definition
+        return () => {}
+      },
+    }
+    fixture.ctx.inject = (_deps, callback) => {
+      callback({
+        effect: fn => fn(),
+        get(name) {
+          if (name !== 'connection') return undefined
+          return {
+            fetch: {
+              register(value) {
+                route = value
+                return () => {}
+              },
+            },
+          }
+        },
+      })
+    }
+    apply(fixture.ctx)
+    assert.equal(command.name, 'delete-archived')
+    assert.equal(route.path, DELETE_ROUTE)
+    assert.deepEqual(route.methods, ['POST'])
+    assert.equal(route.requestBody, 'buffered')
+
+    const response = await route.fetch(new Request(`http://localhost${DELETE_ROUTE}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: COLD_3 }),
+    }))
+    assert.equal(response.status, 200)
+    const body = await response.json()
+    assert.equal(body.ok, true)
+    await assert.rejects(readFile(join(fixture.project, COLD_3, 'session.v4.jsonl.zstd')))
   } finally {
     await rm(fixture.root, { recursive: true, force: true })
   }

@@ -19,6 +19,7 @@ export const inject = ['commands', 'workspaceRegistry', 'sessionPersistence', 's
 const COMMAND = 'delete-archived'
 const CONFIRM = 'confirm'
 const USAGE = 'Usage: /delete-archived (preview) or /delete-archived confirm (delete)'
+export const DELETE_ROUTE = '/api/archive-delete/delete'
 
 let cleaning = false
 
@@ -314,7 +315,115 @@ export async function deleteArchivedSessions(ctx, options = {}) {
 }
 
 /**
- * Register the human-facing command for every composed command adapter.
+ * @param {number} status
+ * @param {unknown} body
+ * @returns {Response}
+ */
+function jsonResponse(status, body) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+    },
+  })
+}
+
+/**
+ * Delete one cold session addressed from the sidebar UI. Unlike the bulk
+ * command this also accepts an ordinary, non-archived cold session.
+ * @param {any} ctx
+ * @param {string} sessionId
+ * @param {{ signal?: AbortSignal }} [options]
+ * @returns {Promise<{ ok: boolean, code?: string, message?: string, deletedDirs?: number, archived?: boolean, warnings?: string[] }>}
+ */
+export async function deleteSessionById(ctx, sessionId, options = {}) {
+  if (typeof sessionId !== 'string' || sessionId.length === 0) {
+    return { ok: false, code: 'invalid-session', message: '会话 ID 无效。' }
+  }
+  if (ctx.sessions.get(sessionId) !== undefined) {
+    return { ok: false, code: 'session-live', message: '该会话正在运行，不能删除。' }
+  }
+
+  const archived = archivedIdsOf(ctx).includes(sessionId)
+  let known = archived
+  if (!known) {
+    known = ctx.workspaceRegistry.list().some(workspace => workspace.sessionIds.includes(sessionId))
+  }
+  if (!known && typeof ctx.sessionPersistence?.stat === 'function') {
+    try {
+      known = (await ctx.sessionPersistence.stat(sessionId)) !== undefined
+    } catch {
+      known = false
+    }
+  }
+  if (!known) {
+    return { ok: false, code: 'session-not-found', message: '会话不存在。' }
+  }
+
+  options.signal?.throwIfAborted?.()
+  const root = sessionRootOf(ctx)
+  const cacheDir = projectionCacheDirOf(ctx)
+  const dirsById = await findSessionDirs(root, [sessionId])
+  const sessionDirs = dirsById.get(sessionId) ?? []
+  const failures = []
+  const warnings = []
+  let deletedDirs = 0
+
+  for (const dir of sessionDirs) {
+    if (!isWithin(root, dir)) {
+      failures.push(`会话目录不在 sessions 根目录内：${dir}`)
+      continue
+    }
+    try {
+      await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 150 })
+      deletedDirs += 1
+    } catch (error) {
+      failures.push(`删除会话目录失败：${messageOf(error)}`)
+    }
+  }
+  if (failures.length > 0) {
+    return { ok: false, code: 'delete-failed', message: failures.join('；') }
+  }
+
+  try {
+    const cacheFile = join(cacheDir, `${encodeSegment(sessionId)}.json`)
+    if (await pathExists(cacheFile)) await rm(cacheFile, { force: true })
+  } catch (error) {
+    warnings.push(`删除投影缓存失败：${messageOf(error)}`)
+  }
+
+  try {
+    for (const workspace of ctx.workspaceRegistry.list()) {
+      await workspace.detachSession(sessionId)
+    }
+  } catch (error) {
+    failures.push(`解除工作区关联失败：${messageOf(error)}`)
+  }
+
+  if (archived) {
+    try {
+      await ctx.workspaceRegistry.unarchiveSession(sessionId)
+    } catch (error) {
+      failures.push(`取消归档失败：${messageOf(error)}`)
+    }
+  }
+
+  try {
+    ctx.emit?.('api-session/removed', sessionId)
+  } catch {
+    // Notification is best-effort; durable state is already updated.
+  }
+
+  if (failures.length > 0) {
+    return { ok: false, code: 'partial-failure', message: failures.join('；'), warnings }
+  }
+  return { ok: true, deletedDirs, archived, warnings }
+}
+
+/**
+ * Register the human-facing command for every composed command adapter, and
+ * the Web-only per-session DELETE route used by the sidebar action.
  * @param {any} ctx
  */
 export function apply(ctx) {
@@ -331,4 +440,38 @@ export function apply(ctx) {
       return { kind: 'error', text: USAGE }
     },
   }), 'dsh-archive-delete: command')
+
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['connection'], (scope) => {
+      const connection = scope.get('connection')
+      if (connection === undefined || typeof connection.fetch?.register !== 'function') return
+      scope.effect(() => connection.fetch.register({
+        path: DELETE_ROUTE,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          let body
+          try {
+            body = await request.json()
+          } catch {
+            return jsonResponse(400, { ok: false, code: 'bad-request', message: '请求体必须是 JSON。' })
+          }
+          const sessionId = body && typeof body === 'object' ? body.sessionId : undefined
+          if (typeof sessionId !== 'string' || sessionId.length === 0) {
+            return jsonResponse(400, { ok: false, code: 'bad-request', message: '缺少 sessionId。' })
+          }
+          try {
+            const result = await deleteSessionById(ctx, sessionId, { signal: request.signal })
+            if (result.ok) return jsonResponse(200, result)
+            const status = result.code === 'session-live' ? 409
+              : result.code === 'session-not-found' ? 404
+                : 500
+            return jsonResponse(status, result)
+          } catch (error) {
+            return jsonResponse(500, { ok: false, code: 'delete-failed', message: messageOf(error) })
+          }
+        },
+      }), 'dsh-archive-delete: web delete route')
+    })
+  }
 }
