@@ -26,6 +26,14 @@
     "session"
   ],
   "license": "MIT",
+  "homepage": "https://github.com/jiangyu2233/dsh-archive-delete#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jiangyu2233/dsh-archive-delete.git"
+  },
+  "bugs": {
+    "url": "https://github.com/jiangyu2233/dsh-archive-delete/issues"
+  },
   "engines": {
     "node": ">=22.19.0",
     "dsh": ">=0.2.0 <0.3.0"

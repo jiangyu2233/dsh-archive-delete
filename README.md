@@ -1,5 +1,7 @@
 # dsh-archive-delete
 
+[GitHub 仓库](https://github.com/jiangyu2233/dsh-archive-delete) · [MIT License](LICENSE)
+
 一个 DeepSeek Harness (`dsh`) 插件：新增 `/delete-archived` 命令，用来**永久删除所有已归档会话**。
 
 默认只预览；只有带上 `confirm` 才会真正删除。
@@ -37,10 +39,10 @@ pnpm dsh plugin --profile web add ./dsh-archive-delete-0.1.0.tgz
 
 ### 从 GitHub 安装
 
-仓库推送后，可以这样安装：
+仓库已经发布到 GitHub，可以直接安装：
 
 ```sh
-dsh plugin --profile web add github:<你的账号>/dsh-archive-delete
+dsh plugin --profile web add github:jiangyu2233/dsh-archive-delete
 ```
 
 本插件是纯 JavaScript，不需要 `prepare` 构建脚本，因此不需要 `allowBuilds` 权限。
