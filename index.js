@@ -124,6 +124,37 @@ function projectionCacheDirOf(ctx) {
 }
 
 /**
+ * Drop one session's projection-cache record through the cache service when it
+ * is present. Going through its table serializes the delete behind any
+ * asynchronous `session/disposed` checkpoint, which otherwise can recreate the
+ * per-record cache file after a plain filesystem delete.
+ * @param {any} ctx
+ * @param {string} sessionId
+ * @returns {Promise<string[]>}
+ */
+async function clearProjectionCache(ctx, sessionId) {
+  const errors = []
+  const cache = ctx.sessionProjectionCache
+    ?? (typeof ctx.get === 'function' ? ctx.get('sessionProjectionCache') : undefined)
+  const table = cache?.table
+  if (table !== undefined && typeof table.delete === 'function') {
+    try {
+      await table.delete(sessionId)
+      return errors
+    } catch (error) {
+      errors.push(`删除投影缓存失败：${messageOf(error)}`)
+    }
+  }
+  try {
+    const cacheFile = join(projectionCacheDirOf(ctx), `${encodeSegment(sessionId)}.json`)
+    if (await pathExists(cacheFile)) await rm(cacheFile, { force: true })
+  } catch (error) {
+    errors.push(`删除投影缓存失败：${messageOf(error)}`)
+  }
+  return errors
+}
+
+/**
  * @param {any} ctx
  * @returns {string[]}
  */
@@ -305,7 +336,6 @@ export async function deleteArchivedSessions(ctx, options = {}) {
     }
     const liveSet = new Set(live)
     const root = sessionRootOf(ctx)
-    const cacheDir = projectionCacheDirOf(ctx)
     const dirsById = await findSessionDirs(root, archived)
     const warnings = []
     const failures = []
@@ -348,12 +378,8 @@ export async function deleteArchivedSessions(ctx, options = {}) {
       // The projection cache is derived data. Its loss is reported, but the
       // authoritative session log has already been removed, so the workspace
       // references are still cleaned instead of leaving a visible ghost.
-      try {
-        const cacheFile = join(cacheDir, `${encodeSegment(id)}.json`)
-        if (await pathExists(cacheFile)) await rm(cacheFile, { force: true })
-      } catch (error) {
-        warnings.push(`${id}: 删除投影缓存失败：${messageOf(error)}`)
-      }
+      const cacheErrors = await clearProjectionCache(ctx, id)
+      for (const error of cacheErrors) warnings.push(`${id}: ${error}`)
 
       try {
         for (const workspace of ctx.workspaceRegistry.list()) {
@@ -445,7 +471,6 @@ export async function deleteSessionById(ctx, sessionId, options = {}) {
 
   options.signal?.throwIfAborted?.()
   const root = sessionRootOf(ctx)
-  const cacheDir = projectionCacheDirOf(ctx)
   const dirsById = await findSessionDirs(root, [sessionId])
   const sessionDirs = dirsById.get(sessionId) ?? []
   const failures = []
@@ -468,12 +493,7 @@ export async function deleteSessionById(ctx, sessionId, options = {}) {
     return { ok: false, code: 'delete-failed', message: failures.join('；') }
   }
 
-  try {
-    const cacheFile = join(cacheDir, `${encodeSegment(sessionId)}.json`)
-    if (await pathExists(cacheFile)) await rm(cacheFile, { force: true })
-  } catch (error) {
-    warnings.push(`删除投影缓存失败：${messageOf(error)}`)
-  }
+  for (const error of await clearProjectionCache(ctx, sessionId)) warnings.push(error)
 
   try {
     for (const workspace of ctx.workspaceRegistry.list()) {

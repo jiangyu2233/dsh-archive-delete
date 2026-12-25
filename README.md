@@ -33,7 +33,7 @@ pnpm dsh plugin --profile web add ./path/to/dsh-archive-delete
 或者使用打包好的 tarball：
 
 ```sh
-pnpm dsh plugin --profile web add ./dsh-archive-delete-0.2.1.tgz
+pnpm dsh plugin --profile web add ./dsh-archive-delete-0.2.2.tgz
 ```
 
 安装后重启 DSH（或等待 profile 热更新），刷新页面即可看到侧边栏删除键和 `/delete-archived` 命令。
